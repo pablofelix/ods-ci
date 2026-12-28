@@ -242,13 +242,15 @@ while (( SECONDS < deadline )); do
             break
         fi
 
-        if bundle="$(find_bundle "${pod}")" && [[ -n "${bundle}" ]]; then
-            if copy_bundle "${pod}" "${bundle}"; then
-                if [[ "${shutdown_requested}" == true ]]; then
-                    log "Hive diagnostics collector stopped"
-                fi
-                exit 0
+        if bundle="$(find_bundle "${pod}")" \
+            && [[ -n "${bundle}" ]] \
+            && [[ "${shutdown_requested}" != true ]] \
+            && copy_bundle "${pod}" "${bundle}"
+        then
+            if [[ "${shutdown_requested}" == true ]]; then
+                log "Hive diagnostics collector stopped"
             fi
+            exit 0
         fi
         if [[ "${shutdown_requested}" == true ]]; then
             break

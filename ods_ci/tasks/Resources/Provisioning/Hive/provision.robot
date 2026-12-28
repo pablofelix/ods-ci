@@ -165,7 +165,7 @@ Validate AWS STS Prerequisites
 Validate AWS STS Secret
     [Documentation]    Checks that a Secret exists and contains a required key without reading values.
     [Arguments]    ${secret_name}    ${required_key}
-    ${go_template} =    Set Variable    {{range $k, $v := .data}}{{$k}}{{"\n"}}{{end}}
+    ${go_template} =    Set Variable    {{range $k, $v := .data}}{{$k}}{{"\\n"}}{{end}}
     ${result} =    Run Process
     ...    command=oc get secret ${secret_name} --namespace ${hive_namespace} --output go-template='${go_template}'
     ...    shell=yes
@@ -260,6 +260,15 @@ Cluster Web Console URL Should Be Set
     Should Not Be Empty    ${web_access.stdout}
     RETURN    ${web_access}
 
+Copy Collector Console Log
+    [Documentation]    Preserves the optional collector console log without affecting provisioning.
+    [Arguments]    ${collector_console}    ${install_log_file}
+    TRY
+        Copy File    ${collector_console}    ${install_log_file}
+    EXCEPT    AS    ${error}
+        Log    Could not preserve Hive installer console log: ${error}    level=WARN    console=True
+    END
+
 Wait For Cluster To Be Ready
     IF    ${use_cluster_pool}
         ${pool_namespace} =    Get Cluster Pool Namespace    ${pool_name}
@@ -277,7 +286,7 @@ Wait For Cluster To Be Ready
     ${collector_console} =    Set Variable    ${artifacts_dir}/${cluster_name}_hive_installer_console.log
     ${has_console} =    Run Keyword And Return Status    File Should Exist    ${collector_console}
     IF    ${has_console}
-        Copy File    ${collector_console}    ${install_log_file}
+        Copy Collector Console Log    ${collector_console}    ${install_log_file}
     END
     Log    Verifying that Cluster '${cluster_name}' has been provisioned and is running according to Hive Pool namespace '${pool_namespace}'      console=True    # robocop: disable:line-too-long
     ${provision_status} =    Run Process

@@ -42,6 +42,12 @@ set -u
 state_dir="${FAKE_OC_STATE_DIR:?}"
 printf '%s\\n' "$*" >> "${state_dir}/calls.log"
 if [[ "$1" == "get" && "$2" == "secret" ]]; then
+    for arg in "$@"; do
+        if [[ "$arg" == go-template=* && "$arg" == *$'\n'* ]]; then
+            echo "Error: go-template contains a literal newline" >&2
+            exit 1
+        fi
+    done
     keys_file="${state_dir}/secrets/$3.keys"
     if [[ ! -f "${keys_file}" ]]; then
         echo "Error from server (NotFound): secrets \"$3\" not found" >&2
@@ -75,6 +81,10 @@ if [[ "$1" == "exec" ]]; then
         esac
     done
     if [[ "$operation" == "find" ]]; then
+        if [[ -f "${state_dir}/slow_bundle_find" ]]; then
+            touch "${state_dir}/bundle_find_started"
+            sleep 1
+        fi
         count=0
         [[ ! -f "${state_dir}/find_count" ]] || count="$(cat "${state_dir}/find_count")"
         count=$((count + 1))
@@ -476,6 +486,38 @@ def test_term_during_bundle_copy_publishes_validated_bundle(fake_oc: Path, tmp_p
     assert not list(output_dir.glob("*.partial"))
 
 
+def test_term_during_bundle_find_does_not_start_bundle_copy(fake_oc: Path, tmp_path: Path) -> None:
+    bundle_source = tmp_path / "source.tar.gz"
+    make_bundle(bundle_source)
+    (fake_oc / "bundle_source").write_bytes(bundle_source.read_bytes())
+    (fake_oc / "slow_bundle_find").touch()
+    output_dir = tmp_path / "artifacts"
+    process = subprocess.Popen(
+        [
+            str(COLLECTOR),
+            "caas-jenkins",
+            "hive.openshift.io/cluster-deployment-name=sts-e2e-test,hive.openshift.io/job-type=provision",
+            str(output_dir),
+            "sts-e2e-test",
+            "60",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    deadline = time.monotonic() + 5
+    while not (fake_oc / "bundle_find_started").exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    process.terminate()
+    output, _ = process.communicate(timeout=10)
+
+    assert (fake_oc / "bundle_find_started").is_file(), output
+    assert process.returncode == 0, output
+    assert not (output_dir / f"sts-e2e-test_{BUNDLE_NAME}").exists()
+    assert "Preserved Hive install log bundle" not in output
+    assert "Hive diagnostics collector stopped" in output
+
+
 def test_robot_start_failure_is_best_effort(tmp_path: Path) -> None:
     result = run_robot_tests(
         tmp_path,
@@ -537,6 +579,35 @@ Pooled AWS Uses Cluster Pool Template
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_console_log_copy_failure_is_best_effort(tmp_path: Path) -> None:
+    result = run_robot_tests(
+        tmp_path,
+        """Console Log Copy Failure Is Best Effort
+    Create Directory    ${artifacts_dir}
+    Copy Collector Console Log    ${artifacts_dir}/missing.log    ${artifacts_dir}/install.log
+    File Should Not Exist    ${artifacts_dir}/install.log
+""",
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_console_log_copy_preserves_existing_file(tmp_path: Path) -> None:
+    result = run_robot_tests(
+        tmp_path,
+        """Console Log Copy Preserves Existing File
+    Create Directory    ${artifacts_dir}
+    Create File    ${artifacts_dir}/collector.log    console output
+    Copy Collector Console Log    ${artifacts_dir}/collector.log    ${artifacts_dir}/install.log
+    File Should Exist    ${artifacts_dir}/install.log
+    ${content}=    Get File    ${artifacts_dir}/install.log
+    Should Be Equal    ${content}    console output
+""",
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_aws_sts_template_uses_release_image_and_supported_fallback() -> None:
     template = jinja2.Template(AWS_STS_TEMPLATE.read_text())
     template_data = {
@@ -589,6 +660,7 @@ def test_aws_sts_preflight_accepts_ccoctl_secret_keys(fake_oc: Path, tmp_path: P
     secret_calls = [line for line in (fake_oc / "calls.log").read_text().splitlines() if line.startswith("get secret ")]
     assert len(secret_calls) == 2
     assert all("go-template" in call for call in secret_calls)
+    assert all('go-template={{range $k, $v := .data}}{{$k}}{{"\\n"}}{{end}}' in call for call in secret_calls)
     assert all("-o json" not in call for call in secret_calls)
 
 
