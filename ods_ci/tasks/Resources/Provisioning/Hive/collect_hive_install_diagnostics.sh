@@ -36,17 +36,20 @@ readonly error_log
 pods_output=""
 pod=""
 bundle=""
-console_copied=false
-installer_log_copied=false
+shutdown_requested=false
 tmp_file=""
+tmp_checksum=""
 
 cleanup() {
-    if [[ -n "${tmp_file}" ]]; then
-        rm -f "${tmp_file}"
-    fi
+    local temporary
+    for temporary in "${tmp_file}" "${tmp_checksum}"; do
+        if [[ -n "${temporary}" ]]; then
+            rm -f "${temporary}"
+        fi
+    done
 }
 trap cleanup EXIT
-trap 'log "Hive diagnostics collector stopped"; exit 0' TERM
+trap 'shutdown_requested=true' TERM
 trap 'exit 130' INT
 
 pod_names() {
@@ -74,6 +77,7 @@ copy_remote_file() {
     local selected_pod="$1"
     local remote_path="$2"
     local destination="$3"
+    local description="$4"
     local temporary="${destination}.tmp.$$"
 
     tmp_file="${temporary}"
@@ -94,8 +98,25 @@ copy_remote_file() {
         tmp_file=""
         return 1
     fi
-    mv -f "${temporary}" "${destination}"
+    if ! mv -f "${temporary}" "${destination}"; then
+        log "ERROR: Failed to preserve ${description} at ${destination}"
+        rm -f "${temporary}"
+        tmp_file=""
+        return 1
+    fi
     tmp_file=""
+}
+
+preserve_partial_bundle() {
+    local temporary="$1"
+    local destination="$2"
+
+    if mv -f "${temporary}" "${destination}.partial"; then
+        log "Preserved incomplete or invalid bundle candidate at ${destination}.partial"
+    else
+        log "ERROR: Failed to preserve incomplete or invalid bundle candidate at ${destination}.partial"
+        rm -f "${temporary}"
+    fi
 }
 
 copy_bundle() {
@@ -105,8 +126,13 @@ copy_bundle() {
     bundle_name="$(basename "${remote_bundle}")"
     local destination="${output_dir}/${cluster_name}_${bundle_name}"
     local temporary="${destination}.tmp.$$"
+    local checksum_destination="${destination}.sha256"
+    local checksum_temporary="${checksum_destination}.tmp.$$"
+    local checksum_output
+    local checksum
 
     tmp_file="${temporary}"
+    tmp_checksum="${checksum_temporary}"
     if ! oc exec \
         --request-timeout=2m \
         --namespace "${namespace}" \
@@ -117,36 +143,78 @@ copy_bundle() {
     then
         rm -f "${temporary}"
         tmp_file=""
+        tmp_checksum=""
         return 1
     fi
 
-    if [[ -s "${temporary}" ]] \
-        && gzip -t "${temporary}" 2>>"${error_log}" \
-        && tar -tzf "${temporary}" >/dev/null 2>>"${error_log}"
-    then
-        mv -f "${temporary}" "${destination}"
-        (cd "$(dirname "${destination}")" && sha256sum "$(basename "${destination}")" >"${destination}.sha256")
-        log "Preserved Hive install log bundle at ${destination}"
+    if [[ ! -s "${temporary}" ]]; then
+        rm -f "${temporary}"
         tmp_file=""
-        return 0
+        tmp_checksum=""
+        log "Hive install log bundle is present but empty: ${remote_bundle}"
+        return 1
     fi
 
-    if [[ -s "${temporary}" ]]; then
-        mv -f "${temporary}" "${destination}.partial"
-        log "Preserved incomplete or invalid bundle candidate at ${destination}.partial"
-    else
-        rm -f "${temporary}"
-        log "Hive install log bundle is present but empty: ${remote_bundle}"
+    if ! gzip -t "${temporary}" 2>>"${error_log}" \
+        || ! tar -tzf "${temporary}" >/dev/null 2>>"${error_log}"
+    then
+        preserve_partial_bundle "${temporary}" "${destination}"
+        tmp_file=""
+        tmp_checksum=""
+        return 1
+    fi
+
+    if ! checksum_output="$(sha256sum "${temporary}" 2>>"${error_log}")" \
+        || [[ -z "${checksum_output}" ]]
+    then
+        log "ERROR: Failed to calculate checksum for ${bundle_name}"
+        preserve_partial_bundle "${temporary}" "${destination}"
+        tmp_file=""
+        tmp_checksum=""
+        return 1
+    fi
+    checksum="${checksum_output%% *}"
+    if ! printf '%s  %s\n' "${checksum}" "$(basename "${destination}")" >"${checksum_temporary}"; then
+        log "ERROR: Failed to write checksum for ${bundle_name}"
+        rm -f "${temporary}" "${checksum_temporary}"
+        tmp_file=""
+        tmp_checksum=""
+        return 1
+    fi
+
+    if ! mv -f "${temporary}" "${destination}"; then
+        log "ERROR: Failed to publish Hive install log bundle at ${destination}"
+        rm -f "${temporary}" "${checksum_temporary}"
+        tmp_file=""
+        tmp_checksum=""
+        return 1
     fi
     tmp_file=""
-    return 1
+
+    if ! mv -f "${checksum_temporary}" "${checksum_destination}"; then
+        log "ERROR: Failed to publish checksum at ${checksum_destination}"
+        rm -f "${destination}" "${checksum_temporary}"
+        tmp_checksum=""
+        return 1
+    fi
+    tmp_checksum=""
+
+    log "Preserved Hive install log bundle at ${destination}"
+    return 0
 }
 
 deadline=$((SECONDS + timeout_seconds))
 log "Starting Hive diagnostics collector for ${cluster_name} in namespace ${namespace} (timeout ${timeout_seconds}s)"
 
 while (( SECONDS < deadline )); do
+    if [[ "${shutdown_requested}" == true ]]; then
+        break
+    fi
+
     if ! pods_output="$(pod_names)"; then
+        if [[ "${shutdown_requested}" == true ]]; then
+            break
+        fi
         sleep "${POLL_INTERVAL}"
         continue
     fi
@@ -154,33 +222,48 @@ while (( SECONDS < deadline )); do
     while IFS= read -r pod; do
         [[ -n "${pod}" ]] || continue
 
-        if [[ "${console_copied}" != true ]]; then
-            if copy_remote_file "${pod}" /tmp/openshift-install-console.log \
-                "${output_dir}/${cluster_name}_hive_installer_console.log"
-            then
-                console_copied=true
-                log "Preserved Hive installer console log"
-            fi
+        if copy_remote_file "${pod}" /tmp/openshift-install-console.log \
+            "${output_dir}/${cluster_name}_hive_installer_console.log" \
+            "Hive installer console log"
+        then
+            log "Preserved Hive installer console log"
+        fi
+        if [[ "${shutdown_requested}" == true ]]; then
+            break
         fi
 
-        if [[ "${installer_log_copied}" != true ]]; then
-            if copy_remote_file "${pod}" /output/.openshift_install.log \
-                "${output_dir}/${cluster_name}_openshift_install.log"
-            then
-                installer_log_copied=true
-                log "Preserved openshift-install log"
-            fi
+        if copy_remote_file "${pod}" /output/.openshift_install.log \
+            "${output_dir}/${cluster_name}_openshift_install.log" \
+            "openshift-install log"
+        then
+            log "Preserved openshift-install log"
+        fi
+        if [[ "${shutdown_requested}" == true ]]; then
+            break
         fi
 
         if bundle="$(find_bundle "${pod}")" && [[ -n "${bundle}" ]]; then
             if copy_bundle "${pod}" "${bundle}"; then
+                if [[ "${shutdown_requested}" == true ]]; then
+                    log "Hive diagnostics collector stopped"
+                fi
                 exit 0
             fi
         fi
+        if [[ "${shutdown_requested}" == true ]]; then
+            break
+        fi
     done <<<"${pods_output}"
 
-    sleep "${POLL_INTERVAL}"
+    if [[ "${shutdown_requested}" != true ]]; then
+        sleep "${POLL_INTERVAL}"
+    fi
 done
+
+if [[ "${shutdown_requested}" == true ]]; then
+    log "Hive diagnostics collector stopped"
+    exit 0
+fi
 
 log "Timed out waiting for a Hive install log bundle; diagnostics may be incomplete"
 exit 1
