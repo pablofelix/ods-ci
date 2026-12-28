@@ -4,9 +4,21 @@
 set -uo pipefail
 
 readonly POLL_INTERVAL="${HIVE_DIAGNOSTICS_POLL_INTERVAL:-10}"
+# Keep the full bundle copy below the 150s stop window used by Robot.
+readonly BUNDLE_COPY_TIMEOUT="${HIVE_DIAGNOSTICS_BUNDLE_COPY_TIMEOUT:-120}"
 
 log() {
     printf -- '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"
+}
+
+run_with_deadline() {
+    local deadline="$1"
+    shift
+    local remaining=$((deadline - SECONDS))
+    if (( remaining <= 0 )); then
+        return 124
+    fi
+    timeout --kill-after=5s "${remaining}s" "$@"
 }
 
 usage() {
@@ -26,6 +38,11 @@ timeout_seconds="$5"
 
 if ! [[ "${timeout_seconds}" =~ ^[1-9][0-9]*$ ]]; then
     log "ERROR: timeout must be a positive integer, got '${timeout_seconds}'"
+    exit 64
+fi
+
+if ! [[ "${BUNDLE_COPY_TIMEOUT}" =~ ^[1-9][0-9]*$ ]]; then
+    log "ERROR: bundle copy timeout must be a positive integer, got '${BUNDLE_COPY_TIMEOUT}'"
     exit 64
 fi
 
@@ -110,8 +127,9 @@ copy_remote_file() {
 preserve_partial_bundle() {
     local temporary="$1"
     local destination="$2"
+    local deadline="$3"
 
-    if mv -f "${temporary}" "${destination}.partial"; then
+    if run_with_deadline "${deadline}" mv -f "${temporary}" "${destination}.partial"; then
         log "Preserved incomplete or invalid bundle candidate at ${destination}.partial"
     else
         log "ERROR: Failed to preserve incomplete or invalid bundle candidate at ${destination}.partial"
@@ -130,10 +148,11 @@ copy_bundle() {
     local checksum_temporary="${checksum_destination}.tmp.$$"
     local checksum_output
     local checksum
+    local deadline=$((SECONDS + BUNDLE_COPY_TIMEOUT))
 
     tmp_file="${temporary}"
     tmp_checksum="${checksum_temporary}"
-    if ! oc exec \
+    if ! run_with_deadline "${deadline}" oc exec \
         --request-timeout=2m \
         --namespace "${namespace}" \
         --container installer \
@@ -155,20 +174,20 @@ copy_bundle() {
         return 1
     fi
 
-    if ! gzip -t "${temporary}" 2>>"${error_log}" \
-        || ! tar -tzf "${temporary}" >/dev/null 2>>"${error_log}"
+    if ! run_with_deadline "${deadline}" gzip -t "${temporary}" 2>>"${error_log}" \
+        || ! run_with_deadline "${deadline}" tar -tzf "${temporary}" >/dev/null 2>>"${error_log}"
     then
-        preserve_partial_bundle "${temporary}" "${destination}"
+        preserve_partial_bundle "${temporary}" "${destination}" "${deadline}"
         tmp_file=""
         tmp_checksum=""
         return 1
     fi
 
-    if ! checksum_output="$(sha256sum "${temporary}" 2>>"${error_log}")" \
+    if ! checksum_output="$(run_with_deadline "${deadline}" sha256sum "${temporary}" 2>>"${error_log}")" \
         || [[ -z "${checksum_output}" ]]
     then
         log "ERROR: Failed to calculate checksum for ${bundle_name}"
-        preserve_partial_bundle "${temporary}" "${destination}"
+        preserve_partial_bundle "${temporary}" "${destination}" "${deadline}"
         tmp_file=""
         tmp_checksum=""
         return 1
@@ -182,18 +201,18 @@ copy_bundle() {
         return 1
     fi
 
-    if ! mv -f "${temporary}" "${destination}"; then
+    if ! run_with_deadline "${deadline}" mv -f "${temporary}" "${destination}"; then
         log "ERROR: Failed to publish Hive install log bundle at ${destination}"
-        rm -f "${temporary}" "${checksum_temporary}"
+        rm -f "${temporary}" "${checksum_temporary}" "${destination}"
         tmp_file=""
         tmp_checksum=""
         return 1
     fi
     tmp_file=""
 
-    if ! mv -f "${checksum_temporary}" "${checksum_destination}"; then
+    if ! run_with_deadline "${deadline}" mv -f "${checksum_temporary}" "${checksum_destination}"; then
         log "ERROR: Failed to publish checksum at ${checksum_destination}"
-        rm -f "${destination}" "${checksum_temporary}"
+        rm -f "${destination}" "${checksum_temporary}" "${checksum_destination}"
         tmp_checksum=""
         return 1
     fi

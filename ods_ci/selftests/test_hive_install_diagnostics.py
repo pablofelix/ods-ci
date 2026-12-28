@@ -486,6 +486,29 @@ def test_term_during_bundle_copy_publishes_validated_bundle(fake_oc: Path, tmp_p
     assert not list(output_dir.glob("*.partial"))
 
 
+@pytest.mark.parametrize("slow_command", ["gzip", "sha256sum"])
+def test_bundle_copy_timeout_cleans_temporary_files(
+    fake_oc: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, slow_command: str
+) -> None:
+    bundle_source = tmp_path / "source.tar.gz"
+    make_bundle(bundle_source)
+    (fake_oc / "bundle_source").write_bytes(bundle_source.read_bytes())
+    slow_bin = tmp_path / "slow-bin"
+    slow_bin.mkdir()
+    slow_command_path = slow_bin / slow_command
+    slow_command_path.write_text(f'#!/usr/bin/env bash\nsleep 2\nexec /usr/bin/{slow_command} "$@"\n')
+    slow_command_path.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{slow_bin}:{os.environ['PATH']}")
+    monkeypatch.setenv("HIVE_DIAGNOSTICS_BUNDLE_COPY_TIMEOUT", "1")
+    output_dir = tmp_path / "artifacts"
+
+    result = run_collector(output_dir, timeout=2)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert not (output_dir / f"sts-e2e-test_{BUNDLE_NAME}").exists()
+    assert not list(output_dir.glob("*.tmp.*"))
+
+
 def test_term_during_bundle_find_does_not_start_bundle_copy(fake_oc: Path, tmp_path: Path) -> None:
     bundle_source = tmp_path / "source.tar.gz"
     make_bundle(bundle_source)
