@@ -21,7 +21,7 @@ The infrastructure configuration variables are used to configure the infrastruct
 | `AWS_SECRET_ACCESS_KEY` | The AWS secret access key. | `""` | `aws` |
 | `aws_worker_architecture` | Architecture for AWS worker nodes | `amd64`                                                     | `aws` |
 | `aws_master_architecture` | Architecture for AWS master nodes | `amd64`                                                     | `aws` |
-| `release_image` | The OpenShift image to use for the cluster. AWS STS requires OpenShift 4.20 or newer. | `"quay.io/openshift-release-dev/ocp-release:4.15.25-multi"` | `all` |
+| `release_image` | The OpenShift image to use for the cluster. Direct AWS STS requires OpenShift 4.20 or newer. | Template-dependent (direct AWS STS: `quay.io/openshift-release-dev/ocp-release:4.20.0-multi`) | `all` |
 | `use_cluster_pool` | Use a Hive ClusterPool (`true`) or a direct ClusterDeployment (`false`). | `true` | `all` |
 | `gcp_region` | The GCP region to use for the cluster. | `us-central1` | `gcp` |
 | `gcp_project_id` | The GCP project ID to use for the cluster. | `""` | `gcp` |

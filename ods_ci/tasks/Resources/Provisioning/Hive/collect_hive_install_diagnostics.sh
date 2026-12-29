@@ -53,9 +53,14 @@ readonly error_log
 pods_output=""
 pod=""
 bundle=""
+bundle_info=""
+bundle_signature=""
+bundle_key=""
+copy_rc=0
 shutdown_requested=false
 tmp_file=""
 tmp_checksum=""
+declare -A invalid_bundle_keys=()
 
 cleanup() {
     local temporary
@@ -87,7 +92,11 @@ find_bundle() {
         "${selected_pod}" \
         -- sh -c 'latest=""; for candidate in /output/log-bundle-*.tar.gz; do
             if [ -f "$candidate" ]; then latest="$candidate"; fi
-        done; if [ -n "$latest" ]; then printf "%s\n" "$latest"; fi'
+        done
+        if [ -n "$latest" ]; then
+            signature="$(stat -c "%s:%Y" -- "$latest" 2>/dev/null)" || exit 1
+            printf "%s\t%s\n" "$latest" "$signature"
+        fi'
 }
 
 copy_remote_file() {
@@ -148,6 +157,7 @@ copy_bundle() {
     local checksum_temporary="${checksum_destination}.tmp.$$"
     local checksum_output
     local checksum
+    local validation_rc
     local deadline=$((SECONDS + BUNDLE_COPY_TIMEOUT))
 
     tmp_file="${temporary}"
@@ -171,15 +181,21 @@ copy_bundle() {
         tmp_file=""
         tmp_checksum=""
         log "Hive install log bundle is present but empty: ${remote_bundle}"
-        return 1
+        return 2
     fi
 
-    if ! run_with_deadline "${deadline}" gzip -t "${temporary}" 2>>"${error_log}" \
-        || ! run_with_deadline "${deadline}" tar -tzf "${temporary}" >/dev/null 2>>"${error_log}"
-    then
+    validation_rc=0
+    run_with_deadline "${deadline}" gzip -t "${temporary}" 2>>"${error_log}" || validation_rc=$?
+    if (( validation_rc == 0 )); then
+        run_with_deadline "${deadline}" tar -tzf "${temporary}" >/dev/null 2>>"${error_log}" || validation_rc=$?
+    fi
+    if (( validation_rc != 0 )); then
         preserve_partial_bundle "${temporary}" "${destination}" "${deadline}"
         tmp_file=""
         tmp_checksum=""
+        if (( validation_rc == 1 || validation_rc == 2 )); then
+            return 2
+        fi
         return 1
     fi
 
@@ -261,15 +277,33 @@ while (( SECONDS < deadline )); do
             break
         fi
 
-        if bundle="$(find_bundle "${pod}")" \
-            && [[ -n "${bundle}" ]] \
-            && [[ "${shutdown_requested}" != true ]] \
-            && copy_bundle "${pod}" "${bundle}"
-        then
+        bundle_info=""
+        if bundle_info="$(find_bundle "${pod}")" && [[ -n "${bundle_info}" ]]; then
             if [[ "${shutdown_requested}" == true ]]; then
-                log "Hive diagnostics collector stopped"
+                break
             fi
-            exit 0
+            if [[ "${bundle_info}" == *$'\t'* ]]; then
+                bundle="${bundle_info%%$'\t'*}"
+                bundle_signature="${bundle_info#*$'\t'}"
+            else
+                bundle="${bundle_info}"
+                bundle_signature=""
+            fi
+            bundle_key="${pod}|${bundle}|${bundle_signature}"
+            if [[ -z "${bundle_signature}" || -z "${invalid_bundle_keys[${bundle_key}]:-}" ]]; then
+                copy_bundle "${pod}" "${bundle}"
+                copy_rc=$?
+                if (( copy_rc == 0 )); then
+                    if [[ "${shutdown_requested}" == true ]]; then
+                        log "Hive diagnostics collector stopped"
+                    fi
+                    exit 0
+                fi
+                if (( copy_rc == 2 )) && [[ -n "${bundle_signature}" ]]; then
+                    invalid_bundle_keys["${bundle_key}"]=1
+                    log "Skipping invalid Hive install log bundle until it changes: ${bundle}"
+                fi
+            fi
         fi
         if [[ "${shutdown_requested}" == true ]]; then
             break

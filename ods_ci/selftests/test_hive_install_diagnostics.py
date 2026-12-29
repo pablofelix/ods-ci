@@ -18,6 +18,7 @@ COLLECTOR = (
 )
 PROVISION_ROBOT = COLLECTOR.with_name("provision.robot")
 AWS_STS_TEMPLATE = COLLECTOR.parent / "AWS/aws-clusterdeployment.yaml"
+DOCS = Path(__file__).parents[1] / "docs" / "infrastructure_configuration_variables.md"
 BUNDLE_NAME = "log-bundle-20261222120000.tar.gz"
 
 
@@ -48,6 +49,10 @@ if [[ "$1" == "get" && "$2" == "secret" ]]; then
             exit 1
         fi
     done
+    if [[ -f "${state_dir}/secret_get_forbidden" ]]; then
+        echo "Error from server (Forbidden): secrets \"$3\" is forbidden" >&2
+        exit 1
+    fi
     keys_file="${state_dir}/secrets/$3.keys"
     if [[ ! -f "${keys_file}" ]]; then
         echo "Error from server (NotFound): secrets \"$3\" not found" >&2
@@ -92,7 +97,9 @@ if [[ "$1" == "exec" ]]; then
         threshold=0
         [[ ! -f "${state_dir}/bundle_threshold" ]] || threshold="$(cat "${state_dir}/bundle_threshold")"
         if (( count > threshold )); then
-            printf '/output/%s\\n' "${FAKE_OC_BUNDLE_NAME}"
+            signature="1:100"
+            [[ ! -f "${state_dir}/bundle_signature" ]] || signature="$(cat "${state_dir}/bundle_signature")"
+            printf '/output/%s\\t%s\\n' "${FAKE_OC_BUNDLE_NAME}" "${signature}"
         fi
         exit 0
     fi
@@ -104,6 +111,10 @@ if [[ "$1" == "exec" ]]; then
                     touch "${state_dir}/bundle_copy_started"
                     sleep 1
                 fi
+                count=0
+                [[ ! -f "${state_dir}/bundle_copy_count" ]] || count="$(cat "${state_dir}/bundle_copy_count")"
+                count=$((count + 1))
+                printf '%s' "$count" > "${state_dir}/bundle_copy_count"
                 [[ ! -f "${state_dir}/bundle_source" ]] || cat "${state_dir}/bundle_source"
                 ;;
             /tmp/openshift-install-console.log)
@@ -216,6 +227,53 @@ def test_invalid_bundle_is_kept_as_partial(fake_oc: Path, tmp_path: Path) -> Non
     assert "Timed out waiting" in result.stdout
 
 
+def test_invalid_bundle_is_copied_once_per_remote_signature(fake_oc: Path, tmp_path: Path) -> None:
+    (fake_oc / "bundle_source").write_bytes(b"not a gzip stream")
+    (fake_oc / "bundle_signature").write_text("14:100")
+    output_dir = tmp_path / "artifacts"
+
+    result = run_collector(output_dir, timeout=1)
+
+    assert result.returncode == 1
+    assert (fake_oc / "bundle_copy_count").read_text() == "1"
+    assert (output_dir / f"sts-e2e-test_{BUNDLE_NAME}.partial").is_file()
+
+
+def test_invalid_bundle_is_retried_after_remote_signature_changes(fake_oc: Path, tmp_path: Path) -> None:
+    (fake_oc / "bundle_source").write_bytes(b"not a gzip stream")
+    (fake_oc / "bundle_signature").write_text("14:100")
+    output_dir = tmp_path / "artifacts"
+    process = subprocess.Popen(
+        [
+            str(COLLECTOR),
+            "caas-jenkins",
+            "hive.openshift.io/cluster-deployment-name=sts-e2e-test,hive.openshift.io/job-type=provision",
+            str(output_dir),
+            "sts-e2e-test",
+            "10",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    partial = output_dir / f"sts-e2e-test_{BUNDLE_NAME}.partial"
+    deadline = time.monotonic() + 5
+    while not partial.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert partial.is_file()
+    assert (fake_oc / "bundle_copy_count").read_text() == "1"
+
+    bundle_source = tmp_path / "source.tar.gz"
+    make_bundle(bundle_source)
+    (fake_oc / "bundle_source").write_bytes(bundle_source.read_bytes())
+    (fake_oc / "bundle_signature").write_text("42:200")
+    output, _ = process.communicate(timeout=10)
+
+    assert process.returncode == 0, output
+    assert (output_dir / f"sts-e2e-test_{BUNDLE_NAME}").is_file()
+    assert int((fake_oc / "bundle_copy_count").read_text()) >= 2
+
+
 def test_exec_forbidden_is_best_effort(fake_oc: Path, tmp_path: Path) -> None:
     (fake_oc / "exec_forbidden").touch()
     output_dir = tmp_path / "artifacts"
@@ -286,7 +344,12 @@ def write_provision_resource(tmp_path: Path) -> Path:
     return resource
 
 
-def run_robot_tests(tmp_path: Path, test_cases: str, variables: str = "") -> subprocess.CompletedProcess:
+def run_robot_tests(
+    tmp_path: Path,
+    test_cases: str,
+    variables: str = "",
+    release_image: str = "quay.io/openshift-release-dev/ocp-release:4.20.0-multi",
+) -> subprocess.CompletedProcess:
     resource = write_provision_resource(tmp_path)
     suite = tmp_path / "robot/suite.robot"
     suite.parent.mkdir(exist_ok=True)
@@ -300,6 +363,7 @@ ${{artifacts_dir}}    {tmp_path / "artifacts"}
 ${{cluster_name}}    sts-e2e-test
 ${{hive_namespace}}    caas-jenkins
 ${{label_selector}}    hive.openshift.io/cluster-deployment-name=sts-e2e-test,hive.openshift.io/job-type=provision
+${{release_image}}    {release_image}
 {variables}
 *** Test Cases ***
 {test_cases}
@@ -665,6 +729,14 @@ def test_aws_sts_template_uses_release_image_and_supported_fallback() -> None:
     assert tuple(int(part) for part in match.groups()) >= (4, 20)
 
 
+def test_aws_sts_docs_do_not_advertise_pre_420_release_image_default() -> None:
+    row = next(line for line in DOCS.read_text().splitlines() if line.startswith("| `release_image`"))
+
+    assert "4.15.25" not in row
+    assert "4.20.0-multi" in row
+    assert "Template-dependent" in row
+
+
 def test_aws_sts_preflight_accepts_ccoctl_secret_keys(fake_oc: Path, tmp_path: Path) -> None:
     write_sts_secret_keys(
         fake_oc,
@@ -685,6 +757,32 @@ def test_aws_sts_preflight_accepts_ccoctl_secret_keys(fake_oc: Path, tmp_path: P
     assert all("go-template" in call for call in secret_calls)
     assert all('go-template={{range $k, $v := .data}}{{$k}}{{"\\n"}}{{end}}' in call for call in secret_calls)
     assert all("-o json" not in call for call in secret_calls)
+
+
+def test_aws_sts_preflight_rejects_release_older_than_420(fake_oc: Path, tmp_path: Path) -> None:
+    result = run_robot_tests(
+        tmp_path,
+        """AWS STS Rejects Unsupported Release
+    Run Keyword And Expect Error    *AWS STS requires OpenShift 4.20 or newer*    Validate AWS STS Prerequisites
+""",
+        release_image="quay.io/openshift-release-dev/ocp-release:4.15.25-multi",
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not (fake_oc / "calls.log").exists()
+
+
+def test_aws_sts_preflight_rejects_unparseable_release_image(fake_oc: Path, tmp_path: Path) -> None:
+    result = run_robot_tests(
+        tmp_path,
+        """AWS STS Rejects Unparseable Release
+    Run Keyword And Expect Error    *could not parse release_image*    Validate AWS STS Prerequisites
+""",
+        release_image="registry.example.invalid/ocp-release:latest",
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not (fake_oc / "calls.log").exists()
 
 
 def test_aws_sts_preflight_requires_ccoctl_manifest_key(fake_oc: Path, tmp_path: Path) -> None:
@@ -708,7 +806,20 @@ def test_aws_sts_preflight_requires_secrets_to_exist(fake_oc: Path, tmp_path: Pa
     result = run_robot_tests(
         tmp_path,
         """AWS STS Secrets Are Required
-    Run Keyword And Expect Error    *sts-e2e-test-manifests*not found*    Validate AWS STS Prerequisites
+    Run Keyword And Expect Error    *sts-e2e-test-manifests*could not be read*NotFound*    Validate AWS STS Prerequisites
+""",
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_aws_sts_preflight_reports_secret_read_errors(fake_oc: Path, tmp_path: Path) -> None:
+    (fake_oc / "secret_get_forbidden").touch()
+
+    result = run_robot_tests(
+        tmp_path,
+        """AWS STS Secret Read Errors Are Reported
+    Run Keyword And Expect Error    *could not be read*Forbidden*    Validate AWS STS Prerequisites
 """,
     )
 
