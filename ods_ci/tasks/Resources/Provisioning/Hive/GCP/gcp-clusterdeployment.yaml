@@ -44,7 +44,7 @@ items:
           userLabels:
             - key: team
               value: {{ team|default("unknown-team") }}
-      pullSecret: {{ pull_secret|default("") }}
+      pullSecret: {{ pull_secret|tojson }}
       sshKey: {{ ssh_key|default("") }}
 - apiVersion: v1
   kind: Secret
