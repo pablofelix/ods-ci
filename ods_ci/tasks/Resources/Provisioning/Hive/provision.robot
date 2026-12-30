@@ -104,7 +104,11 @@ Select Provisioner Template
             Set Task Variable    ${template}    tasks/Resources/Provisioning/Hive/AWS/aws-clusterdeployment.yaml
         END
     ELSE IF    "${provider_type}" == "GCP"
-        Set Task Variable    ${template}    tasks/Resources/Provisioning/Hive/GCP/gcp-cluster.yaml
+        IF    ${use_cluster_pool}
+            Set Task Variable    ${template}    tasks/Resources/Provisioning/Hive/GCP/gcp-cluster.yaml
+        ELSE
+            Set Task Variable    ${template}    tasks/Resources/Provisioning/Hive/GCP/gcp-clusterdeployment.yaml
+        END
     ELSE IF    "${provider_type}" == "OSP"
         Set Task Variable    ${template}    tasks/Resources/Provisioning/Hive/OSP/hive_osp_cluster_template.yaml
     ELSE IF    "${provider_type}" == "IBM"

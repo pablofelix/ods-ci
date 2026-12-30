@@ -1,0 +1,107 @@
+apiVersion: v1
+kind: List
+items:
+- apiVersion: v1
+  kind: Secret
+  metadata:
+    name: {{ hive_cluster_name|default("rhodsgcp") }}-install-config
+    namespace: {{ hive_claim_ns }}
+  type: Opaque
+  stringData:
+    install-config.yaml: |
+      apiVersion: v1
+      baseDomain: {{ base_domain }}
+      credentialsMode: Manual
+      compute:
+      - name: worker
+        platform:
+          gcp:
+            type: {{ worker_node_instance_type|default("n2-standard-16") }}
+        replicas: {{ worker_node_replicas|default("3") }}
+      controlPlane:
+        name: master
+        platform:
+          gcp:
+            type: {{ master_node_instance_type|default("n2-standard-8") }}
+        replicas: {{ master_node_replicas|default("3") }}
+      metadata:
+        name: {{ hive_cluster_name|default("rhodsgcp") }}
+      networking:
+        clusterNetwork:
+        - cidr: 10.128.0.0/14
+          hostPrefix: 23
+        machineNetwork:
+        - cidr: 10.0.0.0/16
+        networkType: {{ ocp_network_type|default("OVNKubernetes") }}
+        serviceNetwork:
+        - 172.30.0.0/16
+      fips: {{ fips_validation|default("false") }}
+      featureSet: TechPreviewNoUpgrade
+      platform:
+        gcp:
+          projectID: {{ gcp_project_id }}
+          region: {{ gcp_region|default("us-east1") }}
+          userLabels:
+            - key: team
+              value: {{ team|default("unknown-team") }}
+      pullSecret: {{ pull_secret|default("") }}
+      sshKey: {{ ssh_key|default("") }}
+- apiVersion: v1
+  kind: Secret
+  metadata:
+    name: {{ hive_cluster_name|default("rhodsgcp") }}-gcp-creds
+    namespace: {{ hive_claim_ns }}
+  type: Opaque
+  stringData:
+    osServiceAccount.json: |
+      {
+        "type": {{ '"' + gcp_service_account_type + '"' }},
+        "project_id": {{ '"' + gcp_project_id + '"' }},
+        "private_key_id": {{ '"' + gcp_private_key_id + '"' }},
+        "private_key": {{ '"' + gcp_private_key + '"' }},
+        "client_email": {{ '"' + gcp_client_email + '"' }},
+        "client_id": {{ '"' + gcp_client_id + '"' }},
+        "auth_uri": {{ '"' + gcp_auth_uri + '"' }},
+        "token_uri": {{ '"' + gcp_token_uri + '"' }},
+        "auth_provider_x509_cert_url": {{ '"' + gcp_auth_provider_x509_cert_url + '"' }},
+        "client_x509_cert_url": {{ '"' + gcp_client_x509_cert_url + '"' }}
+      }
+- apiVersion: hive.openshift.io/v1
+  kind: ClusterImageSet
+  metadata:
+    name: {{ image_set|default("rhods-openshift") }}
+    namespace: {{ hive_claim_ns }}
+  spec:
+    releaseImage: {{ release_image|default("quay.io/openshift-release-dev/ocp-release:4.15.25-x86_64") }}
+- apiVersion: hive.openshift.io/v1
+  kind: ClusterDeployment
+  metadata:
+    name: {{ hive_cluster_name|default("rhodsgcp") }}
+    namespace: {{ hive_claim_ns }}
+    annotations:
+      # Keep the install pod available briefly so the diagnostics collector can
+      # preserve installer logs before Hive cleans up a failed provision.
+      hive.openshift.io/pause-on-install-failure: "10m"
+  spec:
+    baseDomain: {{ base_domain }}
+    clusterName: {{ hive_cluster_name|default("rhodsgcp") }}
+    controlPlaneConfig:
+      servingCertificates: {}
+    platform:
+      gcp:
+        projectID: {{ gcp_project_id }}
+        region: {{ gcp_region|default("us-central1") }}
+        credentialsSecretRef:
+          name: {{ hive_cluster_name|default("rhodsgcp") }}-gcp-creds
+    provisioning:
+      imageSetRef:
+        name: {{ image_set|default("rhods-openshift") }}
+      installConfigSecretRef:
+        name: {{ hive_cluster_name|default("rhodsgcp") }}-install-config
+      manifestsSecretRef:
+        name: {{ hive_cluster_name|default("rhodsgcp") }}-manifests
+      installerEnv:
+        - name: OPENSHIFT_INSTALL_SKIP_HOSTCRYPT_VALIDATION
+          value: 'true'
+    boundServiceAccountSigningKeySecretRef:
+      name: {{ hive_cluster_name|default("rhodsgcp") }}-signing-key
